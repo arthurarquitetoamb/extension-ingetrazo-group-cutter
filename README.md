@@ -40,7 +40,6 @@ C:\Users\<User>\AppData\Roaming\ingetrazo\plugins\group_cutter.py
 
 1. Restart IngeTrazo.
 2. Open the **Extensions** menu → **Group Cutter**.
-3. Shortcut: `Ctrl+Shift+B`.
 
 ## Usage
 
