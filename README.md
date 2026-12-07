@@ -53,9 +53,9 @@ C:\Users\<User>\AppData\Roaming\ingetrazo\plugins\group_cutter.py
 8. Click **Apply cut**.
 9. It is recommended to use the native **Simplify Mesh** tool to achieve smooth faces.
     
-## Restoring Originals
+## Restoring and update Originals
 
-- **`Ctrl+Z`:** Undo the cut operation; restores the originals and removes the proxies.
+- **Reference models:** There is an option to view the reference models so that they can be edited and updated in Restore from guide.
 - **Remove cuts:** Button in the panel that deletes all cut proxies and restores the source groups.
 
 ## Working with Multiple Cuts
