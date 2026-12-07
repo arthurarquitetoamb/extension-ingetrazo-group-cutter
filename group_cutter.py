@@ -38,18 +38,25 @@ from core.mesh import Mesh
 from tools.base import Tool
 
 EXT_KEY = "group_cutter"
-EPS = 1.0e-8
+EPS = 1.0e-7
 
 
 def _key(point):
     """Stable key used to join section segments into cap loops."""
-    return tuple(round(float(value), 7) for value in point)
+    return tuple(round(float(value), 6) for value in point)
 
 
 def _clip_ring(ring, origin, normal):
     """Clip one polygon by a half-space; return its ring and cut segments."""
-    clipped = []
-    crossings = []
+    if len(ring) < 3:
+        return [], []
+    clipped, crossings = [], []
+
+    def append_unique(target, point):
+        point = np.asarray(point, dtype=float)
+        if not target or float(np.linalg.norm(target[-1] - point)) > EPS:
+            target.append(point)
+
     for index, first in enumerate(ring):
         second = ring[(index + 1) % len(ring)]
         first_distance = float(np.dot(first - origin, normal))
@@ -57,102 +64,154 @@ def _clip_ring(ring, origin, normal):
         first_inside = first_distance >= -EPS
         second_inside = second_distance >= -EPS
         if first_inside:
-            clipped.append(first)
+            append_unique(clipped, first)
         if first_inside != second_inside:
-            factor = first_distance / (first_distance - second_distance)
+            denominator = first_distance - second_distance
+            if abs(denominator) <= EPS:
+                continue
+            factor = float(np.clip(first_distance / denominator, 0.0, 1.0))
             point = first + (second - first) * factor
-            clipped.append(point)
-            crossings.append(point)
+            append_unique(clipped, point)
+            append_unique(crossings, point)
+
+    if len(clipped) > 1 and np.linalg.norm(clipped[0] - clipped[-1]) <= EPS:
+        clipped.pop()
+    if len(crossings) > 1 and np.linalg.norm(crossings[0] - crossings[-1]) <= EPS:
+        crossings.pop()
+    if len(clipped) < 3:
+        clipped = []
     return clipped, crossings
 
 
 def _cap_loops(segments, normal):
-    """Join intersection segments into closed, correctly oriented cap rings."""
+    """Join undirected section segments into deterministic closed cap rings.
+
+    The previous implementation stored both directions of every edge in the
+    pending-edge set, but removed only the direction it traversed. That made
+    the walker immediately travel back over the same edge and could prevent
+    caps from being generated (a failure especially visible when the optional
+    Manifold3D package was unavailable).
+    """
     if not segments:
         return []
-    positions = {point: np.array(point, dtype=float)
-                 for segment in segments for point in segment}
+
+    positions = {}
+    edges = set()
     adjacency = {}
-    unused = set()
     for first, second in segments:
         if first == second:
             continue
-        adjacency.setdefault(first, []).append(second)
-        adjacency.setdefault(second, []).append(first)
-        unused.add((first, second))
-        unused.add((second, first))
+        positions[first] = np.asarray(first, dtype=float)
+        positions[second] = np.asarray(second, dtype=float)
+        edge = tuple(sorted((first, second)))
+        if edge in edges:
+            continue
+        edges.add(edge)
+        adjacency.setdefault(first, set()).add(second)
+        adjacency.setdefault(second, set()).add(first)
 
     loops = []
-    while unused:
-        first, second = next(iter(unused))
-        start, current = first, second
-        loop = [first, second]
-        unused.discard((first, second))
+    # A valid simple contour has degree two at every vertex. Walk each
+    # connected component separately so one malformed component cannot
+    # corrupt otherwise valid section contours.
+    while edges:
+        component_start = min(
+            (point for point in adjacency if any(
+                tuple(sorted((point, other))) in edges
+                for other in adjacency[point])),
+            key=lambda point: (point[0], point[1], point[2]),
+        )
+        first_neighbors = sorted(
+            other for other in adjacency[component_start]
+            if tuple(sorted((component_start, other))) in edges
+        )
+        if not first_neighbors:
+            break
+
+        start = component_start
+        previous = None
+        current = first_neighbors[0]
+        loop = [start]
+        closed = False
         guard = 0
-        while current != start and guard < 100000:
+        while guard <= len(edges) + len(adjacency) + 2:
             guard += 1
-            candidates = [point for point in adjacency.get(current, [])
-                          if (current, point) in unused]
-            if not candidates:
+            edge = tuple(sorted((current, loop[-1])))
+            edges.discard(edge)
+            if current == start:
+                closed = True
                 break
-            following = candidates[0]
-            unused.discard((current, following))
-            loop.append(following)
-            current = following
-        if current != start or len(loop) < 4:
+            loop.append(current)
+
+            candidates = sorted(
+                other for other in adjacency.get(current, ())
+                if tuple(sorted((current, other))) in edges
+                and other != previous
+            )
+            if len(candidates) != 1:
+                # Branching/open contours are not safe to cap as a polygon.
+                break
+            previous, current = loop[-2], candidates[0]
+
+        if not closed or len(loop) < 3:
             continue
-        loop = loop[:-1]
+
         points = [positions[point] for point in loop]
-        center = sum(points) / len(points)
-        cap_normal = np.zeros(3)
+        center = np.mean(points, axis=0)
+        cap_normal = np.zeros(3, dtype=float)
         for index, point in enumerate(points):
             following = points[(index + 1) % len(points)]
             cap_normal += np.cross(point - center, following - center)
         if float(np.dot(cap_normal, normal)) > 0.0:
             loop.reverse()
-        loops.append([positions[point] for point in loop])
+            points.reverse()
+        loops.append(points)
 
+    # Preserve the legacy visual fallback for open/non-manifold meshes, but
+    # only when no proper closed contour could be recovered.
     if not loops and len(positions) >= 3:
-        # Open/non-manifold meshes may not close an edge loop. Use the convex
-        # hull of the available intersection points as a visual cap fallback.
         reference = (np.array([0.0, 0.0, 1.0])
                      if abs(float(normal[2])) < 0.9
                      else np.array([1.0, 0.0, 0.0]))
         horizontal = np.cross(normal, reference)
-        horizontal /= np.linalg.norm(horizontal)
-        vertical = np.cross(normal, horizontal)
-        points = list(positions.values())
-        center = sum(points) / len(points)
-        projected = sorted((float(np.dot(point - center, horizontal)),
-                            float(np.dot(point - center, vertical)), point)
-                           for point in points)
+        length = float(np.linalg.norm(horizontal))
+        if length > 1.0e-12:
+            horizontal /= length
+            vertical = np.cross(normal, horizontal)
+            points = list(positions.values())
+            center = np.mean(points, axis=0)
+            projected = sorted(
+                (float(np.dot(point - center, horizontal)),
+                 float(np.dot(point - center, vertical)), point)
+                for point in points
+            )
 
-        def cross_2d(first, second, third):
-            return ((second[0] - first[0]) * (third[1] - first[1])
-                    - (second[1] - first[1]) * (third[0] - first[0]))
+            def cross_2d(first, second, third):
+                return ((second[0] - first[0]) * (third[1] - first[1])
+                        - (second[1] - first[1]) * (third[0] - first[0]))
 
-        lower = []
-        for point in projected:
-            while len(lower) >= 2 and cross_2d(
-                    lower[-2], lower[-1], point) <= 0.0:
-                lower.pop()
-            lower.append(point)
-        upper = []
-        for point in reversed(projected):
-            while len(upper) >= 2 and cross_2d(
-                    upper[-2], upper[-1], point) <= 0.0:
-                upper.pop()
-            upper.append(point)
-        hull = lower[:-1] + upper[:-1]
-        if len(hull) >= 3:
-            ring = [entry[2] for entry in hull]
-            cap_normal = np.zeros(3)
-            for index, point in enumerate(ring):
-                following = ring[(index + 1) % len(ring)]
-                cap_normal += np.cross(point - center, following - center)
-            if float(np.dot(cap_normal, normal)) > 0.0:
-                ring.reverse()
-            loops.append(ring)
+            lower = []
+            for point in projected:
+                while len(lower) >= 2 and cross_2d(
+                        lower[-2], lower[-1], point) <= 0.0:
+                    lower.pop()
+                lower.append(point)
+            upper = []
+            for point in reversed(projected):
+                while len(upper) >= 2 and cross_2d(
+                        upper[-2], upper[-1], point) <= 0.0:
+                    upper.pop()
+                upper.append(point)
+            hull = lower[:-1] + upper[:-1]
+            if len(hull) >= 3:
+                ring = [entry[2] for entry in hull]
+                cap_normal = np.zeros(3, dtype=float)
+                for index, point in enumerate(ring):
+                    following = ring[(index + 1) % len(ring)]
+                    cap_normal += np.cross(point - center, following - center)
+                if float(np.dot(cap_normal, normal)) > 0.0:
+                    ring.reverse()
+                loops.append(ring)
     return loops
 
 
@@ -445,6 +504,20 @@ def _clip_group(scene, source, planes, name, kind, parameters, cap_color,
     flat_points = []
     ring_sizes = []
     face_attributes = []
+    if not planes:
+        raise ValueError("No clipping planes were provided.")
+    normalized_planes = []
+    for origin, normal in planes:
+        origin = np.asarray(origin, dtype=float)
+        normal = np.asarray(normal, dtype=float)
+        length = float(np.linalg.norm(normal))
+        if origin.shape != (3,) or normal.shape != (3,) or not np.all(np.isfinite(origin)):
+            raise ValueError("A clipping plane contains invalid coordinates.")
+        if not np.all(np.isfinite(normal)) or length <= EPS:
+            raise ValueError("A clipping plane has an invalid normal.")
+        normalized_planes.append((origin, normal / length))
+    planes = normalized_planes
+
     section_segments = {index: [] for index in range(len(planes))}
     source_material = getattr(source, "material", None)
     source_color = None
@@ -497,7 +570,7 @@ def _clip_group(scene, source, planes, name, kind, parameters, cap_color,
         try:
             boolean_caps = _boolean_cap_rings(source, planes)
         except Exception as exc:
-            print(f"Group Cutter: boolean cap fallback for {source.name}: {exc}")
+            print(f"Group Cutter: Manifold3D cap fallback for {source.name}: {exc}")
         for plane_index, (origin, normal) in enumerate(planes):
             cap_rings = boolean_caps.get(plane_index)
             if cap_rings is None:
@@ -762,7 +835,7 @@ def _guide_configuration(guide):
 
 
 def _restore_cuts_from_guide(scene, cap_sections=True,
-                             cap_colors=None):
+                             cap_colors=None, show_source_layer=False):
     """Rebuild existing cuts after the user moves/resizes their guide."""
     guides = [group for group in scene.groups
               if isinstance(getattr(group, "ext", None), dict)
@@ -801,7 +874,41 @@ def _restore_cuts_from_guide(scene, cap_sections=True,
         source.hidden = False
     cap_colors = cap_colors or {}
     created = []
+
+    # Restore must never leave the rebuilt proxy on an invisible layer. The
+    # source is moved to the dedicated hidden layer by _clip_group(), while
+    # the display proxy stays on a visible layer. Prefer the source's original
+    # layer, but fall back to another visible layer if that layer is hidden.
+    layers_by_name = {
+        str(getattr(layer, "name", "")): layer for layer in scene.layers
+    }
+
+    def visible_display_layer(preferred_name):
+        preferred = layers_by_name.get(str(preferred_name or ""))
+        if preferred is not None and bool(getattr(preferred, "visible", True)):
+            return str(preferred.name)
+        for layer in scene.layers:
+            if (str(getattr(layer, "name", "")) != hidden_layer.name
+                    and bool(getattr(layer, "visible", True))):
+                return str(layer.name)
+        # If the document has no visible display layer, make the preferred
+        # layer visible. Original source groups remain on the hidden layer.
+        if preferred is not None:
+            preferred.visible = True
+            return str(preferred.name)
+        return None
+
     for source in sources:
+        if source not in scene.groups:
+            continue
+        original_layer_name = getattr(source, "layer", None)
+        # Optional: make the source's original layer visible on request.
+        # The source group itself is still moved to the dedicated hidden
+        # layer by _clip_group(), so only the regenerated display proxy shows.
+        if show_source_layer and original_layer_name is not None:
+            source_layer = layers_by_name.get(str(original_layer_name))
+            if source_layer is not None:
+                source_layer.visible = True
         proxy = _clip_group(
             scene,
             source,
@@ -817,12 +924,15 @@ def _restore_cuts_from_guide(scene, cap_sections=True,
                 "restored_from_guide": True,
             },
             cap_colors.get(
-                str(getattr(source, "layer", "")) if getattr(source, "layer", None) is not None else "",
+                str(original_layer_name) if original_layer_name is not None else "",
                 (0.35, 0.37, 0.41)),
             cap_sections=cap_sections,
             hidden_layer=hidden_layer,
         )
-        proxy.hidden = False  # Garantir que o proxy fique visível
+        display_layer = visible_display_layer(original_layer_name)
+        if display_layer is not None:
+            proxy.layer = display_layer
+        proxy.hidden = False
         created.append(proxy)
     guide_cap_color = guide.ext[EXT_KEY].get("cap_color") if created else None
     _make_guide(scene, kind, center, dimensions, orientation,
@@ -942,6 +1052,14 @@ class GroupCutterPanel(QWidget):
 
         buttons = QHBoxLayout()
         self._apply = QPushButton("Apply cut", self)
+        self._show_source_layer = QCheckBox(
+            "Make the source group's layer visible during regeneration", self)
+        self._show_source_layer.setChecked(False)
+        self._show_source_layer.setToolTip(
+            "When enabled, turns on the original layer of each source group. "
+            "The original source geometry remains hidden; the regenerated cut is shown.")
+        root.addWidget(self._show_source_layer)
+
         self._restore = QPushButton("Restore from guide", self)
         self._remove = QPushButton("Remove cuts", self)
         self._apply.clicked.connect(self._apply_cut)
@@ -1259,7 +1377,8 @@ class GroupCutterPanel(QWidget):
         def restore(scene):
             created = _restore_cuts_from_guide(
                 scene, cap_sections=cap_sections,
-                cap_colors=cap_colors)
+                cap_colors=cap_colors,
+                show_source_layer=self._show_source_layer.isChecked())
             result["count"] = len(created)
 
         history = viewport.history
